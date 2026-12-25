@@ -1,0 +1,5 @@
+#!/bin/sh
+# Launcher for the Fernweave self-hosting compiler.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
+exec "$ROOT/fweave" run --max-steps 2000000000 "$DIR/src/compiler.fweave" -- "$@"

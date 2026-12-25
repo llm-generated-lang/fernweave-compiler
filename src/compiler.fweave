@@ -1,0 +1,586 @@
+# Fernweave self-hosting compiler (source language: Fernweave).
+#
+# Conforms to the language constraints: no recursion, no loop syntax, no
+# conditional control flow.  The lexer is a fold over characters carrying an
+# explicit state machine; the parser is a fold over tokens carrying an explicit
+# frame stack (a pushdown automaton); tree unwinding on a closing token is a
+# bounded fold over the frame stack.  All selection uses select(...).
+#
+# Target: canonical JSON IR (fernweave-ir/1), the same format emitted by
+# `fweave ir`.  See README.md for the accepted subset and limits.
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+# Branchless choice of thunks: select is strict, so choosing between two
+# lambda values delays evaluation of the unselected arm until after selection.
+fn choose(cond, yes, no) =
+  let picked = select(cond, yes, no)
+  in picked(null)
+
+fn pos_str(file, line, col, kind, msg) =
+  file + ":" + to_string(line) + ":" + to_string(col) + ": " + kind + ": " + msg
+
+fn contains_str(hay, needle) = contains(hay, needle)
+
+fn list_snoc(xs, x) = append(xs, x)
+
+fn sans_last(xs) = slice(xs, 0, len(xs) - 1)
+
+fn is_ws(c) = contains(" \t\r\n", c)
+
+fn is_digit_char(c) = contains("0123456789", c)
+
+fn is_hex_char(c) = contains("0123456789abcdefABCDEF", c)
+
+fn is_single_sym(c) = contains("()[]{},.:\\+*/%", c)
+
+fn forbidden_message(word) =
+  get({
+    "if": "branching is forbidden in Fernweave; use select(condition, when_true, when_false), which evaluates both arguments",
+    "else": "branching is forbidden in Fernweave; use select(condition, when_true, when_false)",
+    "elif": "branching is forbidden in Fernweave; use nested select(...) expressions",
+    "then": "branching is forbidden in Fernweave; use select(condition, when_true, when_false)",
+    "while": "loops are forbidden in Fernweave; use fold(xs, init, step) or range(start, stop)",
+    "for": "loops are forbidden in Fernweave; use map, filter, fold, or range",
+    "loop": "loops and recursion are forbidden in Fernweave; use fold/map/filter over a finite collection",
+    "match": "pattern branching is forbidden in Fernweave; use select(...) and record field access",
+    "when": "pattern branching is forbidden in Fernweave; use select(...)",
+    "switch": "branching is forbidden in Fernweave; use select(...)",
+    "case": "branching is forbidden in Fernweave; use select(...)",
+    "return": "early return is forbidden in Fernweave; every function body is one expression",
+    "break": "there are no loops to break out of in Fernweave",
+    "continue": "there are no loops to continue in Fernweave",
+    "yield": "generators are not part of Fernweave; return a list with map/filter/fold",
+    "def": "Fernweave functions use 'fn name(args) = expression'; definitions cannot call themselves or later definitions",
+    "class": "Fernweave has records and functions, not classes",
+    "var": "Fernweave bindings are immutable; use let",
+    "do": "there are no statement blocks; sequence effects with nested let ... in"
+  }, word, null)
+
+fn is_forbidden(word) = not(is_null(forbidden_message(word)))
+
+fn is_keyword(word) = contains(["fn", "let", "in", "import", "as", "true", "false", "null"], word)
+
+fn is_plain_ident(word) = not(is_keyword(word)) and not(is_forbidden(word))
+
+# ---------------------------------------------------------------------------
+# lexer: a fold over characters with an explicit mode/state record
+# ---------------------------------------------------------------------------
+
+fn lex_init(file) = {
+  file: file, toks: [], line: 1, col: 1,
+  mode: "norm", buf: "", nbuf: "", sbuf: [], ubuf: "", ubrace: false, ucount: 0,
+  sl: 1, sc: 1, pending: null, pl: 1, pc: 1, error: null
+}
+
+fn lex_fail(st, line, col, msg) =
+  choose(st.error != null, \_ -> st, \_ -> set(st, "error", pos_str(st.file, line, col, "lex error", msg)))
+
+fn lex_bump(st, ch) =
+  choose(ch == "\n", \_ -> set(set(st, "line", st.line + 1), "col", 1), \_ -> set(st, "col", st.col + 1))
+
+fn lex_emit(st, kind, val, line, col) =
+  set(st, "toks", append(st.toks, {k: kind, v: val, line: line, col: col}))
+
+fn num_kind(text) =
+  choose(contains(text, ".") or contains(lower(text), "e"), \_ -> "FLOAT", \_ -> "INT")
+
+fn emit_num(st, text, line, col) =
+  let kind = num_kind(text)
+  in choose(kind == "FLOAT", \_ -> lex_emit(st, "FLOAT", text, line, col), \_ -> lex_emit(st, "INT", parse_int(text), line, col))
+
+fn pair_valid(a, b) = contains(["==", "!=", "<=", ">=", "|>", "->"], a + b)
+
+fn single_pending_valid(a) = contains(["=", "<", ">", "-"], a)
+
+fn lex_norm_core(st, ch) =
+  let l = st.line
+  let c = st.col
+  in choose(is_ws(ch), \_ -> lex_bump(st, ch), \_ -> choose(ch == "#", \_ -> set(lex_bump(st, ch), "mode", "comment"), \_ -> choose(is_ident_start(ch), \_ -> let s1 = lex_bump(st, ch)
+       in set(set(set(set(s1, "mode", "ident"), "buf", ch), "sl", l), "sc", c), \_ -> choose(is_digit_char(ch), \_ -> let s1 = lex_bump(st, ch)
+         in set(set(set(set(set(s1, "mode", "num"), "buf", ch), "nbuf", ch), "sl", l), "sc", c), \_ -> choose(ch == "\"", \_ -> let s1 = lex_bump(st, ch)
+         in set(set(set(set(s1, "mode", "str"), "sbuf", []), "sl", l), "sc", c), \_ -> choose(contains("=!<>|-", ch), \_ -> let s1 = lex_bump(st, ch)
+         in set(set(set(s1, "pending", ch), "pl", l), "pc", c), \_ -> choose(is_single_sym(ch), \_ -> lex_bump(lex_emit(st, "sym", ch, l, c), ch), \_ -> lex_fail(st, l, c, "unexpected character '" + ch + "'"))))))))
+
+fn lex_norm_pending(st, ch) =
+  let p = st.pending
+  in choose(pair_valid(p, ch), \_ -> let s1 = lex_emit(st, "sym", p + ch, st.pl, st.pc)
+       let s2 = set(set(s1, "pending", null), "mode", "norm")
+       in lex_bump(s2, ch), \_ -> choose(single_pending_valid(p), \_ -> let s1 = lex_emit(st, "sym", p, st.pl, st.pc)
+         let s2 = set(set(s1, "pending", null), "mode", "norm")
+         in lex_norm_core(s2, ch), \_ -> lex_fail(st, st.pl, st.pc, "unexpected character '" + p + "'")))
+
+fn lex_norm(st, ch) =
+  choose(st.pending != null, \_ -> lex_norm_pending(st, ch), \_ -> lex_norm_core(st, ch))
+
+fn lex_ident(st, ch) =
+  choose(is_ident_continue(ch), \_ -> lex_bump(set(st, "buf", st.buf + ch), ch), \_ -> let s1 = lex_emit(st, "IDENT", st.buf, st.sl, st.sc)
+    let s2 = set(set(s1, "mode", "norm"), "buf", "")
+    in lex_norm_core(s2, ch))
+
+fn finalize_num_token(st, text) =
+  let s1 = emit_num(st, text, st.sl, st.sc)
+  in set(set(set(s1, "mode", "norm"), "buf", ""), "nbuf", "")
+
+fn lex_num(st, ch) =
+  choose(is_digit_char(ch), \_ -> lex_bump(set(st, "buf", st.buf + ch), ch), \_ -> choose(ch == "." and not(contains(st.buf, ".")) and not(contains(lower(st.buf), "e")), \_ -> lex_bump(set(set(st, "mode", "numdot"), "nbuf", st.buf), ch), \_ -> choose((ch == "e" or ch == "E") and not(contains(lower(st.buf), "e")), \_ -> lex_bump(set(set(set(st, "mode", "numexp0"), "nbuf", st.buf), "buf", st.buf + ch), ch), \_ -> lex_norm_core(finalize_num_token(st, st.buf), ch))))
+
+fn lex_numdot(st, ch) =
+  choose(is_digit_char(ch), \_ -> lex_bump(set(set(set(st, "mode", "num"), "buf", st.nbuf + "." + ch), "sl", st.sl), ch), \_ -> lex_norm_core(finalize_num_token(st, st.nbuf), ch))
+
+fn lex_numexp0(st, ch) =
+  choose(is_digit_char(ch), \_ -> lex_bump(set(set(st, "mode", "num"), "buf", st.buf + ch), ch), \_ -> choose(ch == "+" or ch == "-", \_ -> lex_bump(set(set(st, "mode", "numexpsign"), "buf", st.buf + ch), ch), \_ -> lex_norm_core(finalize_num_token(st, st.nbuf), ch)))
+
+fn lex_numexpsign(st, ch) =
+  choose(is_digit_char(ch), \_ -> lex_bump(set(set(st, "mode", "num"), "buf", st.buf + ch), ch), \_ -> lex_norm_core(finalize_num_token(st, st.nbuf), ch))
+
+fn lex_str(st, ch) =
+  choose(ch == "\"", \_ -> let s1 = lex_emit(st, "STRING", join(st.sbuf, ""), st.sl, st.sc)
+    let s2 = lex_bump(s1, ch)
+    in set(set(set(s2, "mode", "norm"), "sbuf", []), "sl", 1), \_ -> choose(ch == "\\", \_ -> set(lex_bump(st, ch), "mode", "esc"), \_ -> choose(ch == "\n", \_ -> lex_fail(st, st.line, st.col, "unterminated string literal (newlines must be escaped as \\n)"), \_ -> lex_bump(set(st, "sbuf", append(st.sbuf, ch)), ch))))
+
+fn simple_escape(ch) =
+  at({n: "\n", t: "\t", r: "\r", "\\": "\\", "\"": "\"", "0": "\u{0}"}, ch)
+
+fn lex_esc(st, ch) =
+  let e = simple_escape(ch)
+  in choose(not(is_null(e)), \_ -> lex_bump(set(set(set(st, "sbuf", append(st.sbuf, e)), "mode", "str"), "sl", 1), ch), \_ -> choose(ch == "u", \_ -> set(lex_bump(st, ch), "mode", "ustart"), \_ -> lex_fail(st, st.line, st.col, "unknown escape sequence \\" + ch)))
+
+fn append_code_point(st, cp, ch) =
+  choose(is_null(cp) or cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343), \_ -> lex_fail(st, st.sl, st.sc, "invalid unicode escape"), \_ -> lex_bump(set(set(set(st, "sbuf", append(st.sbuf, chr(cp))), "mode", "str"), "sl", 1), ch))
+
+fn lex_u(st, ch) =
+  choose(st.ubrace, \_ -> choose(ch == "}", \_ -> choose(len(st.ubuf) == 0, \_ -> lex_fail(st, st.sl, st.sc, "invalid unicode escape \\u{}"), \_ -> append_code_point(st, parse_int(st.ubuf, 16), ch)), \_ -> choose(is_hex_char(ch), \_ -> lex_bump(set(st, "ubuf", st.ubuf + ch), ch), \_ -> lex_fail(st, st.sl, st.sc, "invalid unicode escape \\u{" + st.ubuf + ch + "}"))), \_ -> choose(is_hex_char(ch), \_ -> let buf2 = st.ubuf + ch
+      in choose(len(buf2) == 4, \_ -> append_code_point(st, parse_int(buf2, 16), ch), \_ -> lex_bump(set(st, "ubuf", buf2), ch)), \_ -> lex_fail(st, st.sl, st.sc, "invalid unicode escape \\u" + st.ubuf + ch)))
+
+fn lex_ustart(st, ch) =
+  choose(ch == "{", \_ -> lex_bump(set(set(set(st, "mode", "u"), "ubrace", true), "ubuf", ""), ch), \_ -> choose(is_hex_char(ch), \_ -> let s1 = set(set(set(st, "mode", "u"), "ubrace", false), "ubuf", "")
+      in lex_u(s1, ch), \_ -> lex_fail(st, st.sl, st.sc, "\\u escape needs four hex digits or \\u{...}")))
+
+fn lex_comment(st, ch) =
+  choose(ch == "\n", \_ -> set(lex_bump(st, ch), "mode", "norm"), \_ -> lex_bump(st, ch))
+
+fn lex_mode(st, mode, ch) =
+  choose(st.error != null, \_ -> st, \_ -> choose(mode == "norm", \_ -> lex_norm(st, ch), \_ -> choose(mode == "ident", \_ -> lex_ident(st, ch), \_ -> choose(mode == "num", \_ -> lex_num(st, ch), \_ -> choose(mode == "numdot", \_ -> lex_numdot(st, ch), \_ -> choose(mode == "numexp0", \_ -> lex_numexp0(st, ch), \_ -> choose(mode == "numexpsign", \_ -> lex_numexpsign(st, ch), \_ -> choose(mode == "str", \_ -> lex_str(st, ch), \_ -> choose(mode == "esc", \_ -> lex_esc(st, ch), \_ -> choose(mode == "ustart", \_ -> lex_ustart(st, ch), \_ -> choose(mode == "u", \_ -> lex_u(st, ch), \_ -> choose(mode == "comment", \_ -> lex_comment(st, ch), \_ -> st))))))))))))
+
+fn lex_finish_pending(st) =
+  choose(st.pending == null, \_ -> st, \_ -> choose(single_pending_valid(st.pending), \_ -> set(lex_emit(st, "sym", st.pending, st.pl, st.pc), "pending", null), \_ -> lex_fail(st, st.pl, st.pc, "unexpected character '" + st.pending + "'")))
+
+fn lex_finish_mode(st) =
+  choose(st.error != null, \_ -> st, \_ -> choose(st.mode == "ident", \_ -> lex_emit(st, "IDENT", st.buf, st.sl, st.sc), \_ -> choose(st.mode == "num", \_ -> emit_num(st, st.buf, st.sl, st.sc), \_ -> choose(st.mode == "numdot", \_ -> emit_num(st, st.nbuf, st.sl, st.sc), \_ -> choose(st.mode == "numexp0", \_ -> emit_num(st, st.nbuf, st.sl, st.sc), \_ -> choose(st.mode == "numexpsign", \_ -> emit_num(st, st.nbuf, st.sl, st.sc), \_ -> choose(st.mode == "str" or st.mode == "esc" or st.mode == "ustart" or st.mode == "u", \_ -> lex_fail(st, st.sl, st.sc, "unterminated string literal"), \_ -> st)))))))
+
+fn lex_finish(st) =
+  let s1 = lex_finish_pending(st)
+  let s2 = lex_finish_mode(s1)
+  in choose(s2.error != null, \_ -> s2, \_ -> lex_emit(s2, "EOF", null, s2.line, s2.col))
+
+fn lex_step(table, st, ch) =
+  let h = at(table, st.mode)
+  in choose(is_null(h), \_ -> st, \_ -> h(st, ch))
+
+fn lex_source(src, filename) =
+  let init = lex_init(filename)
+  let table = {
+    norm: \s, c -> lex_norm(s, c),
+    ident: \s, c -> lex_ident(s, c),
+    num: \s, c -> lex_num(s, c),
+    numdot: \s, c -> lex_numdot(s, c),
+    numexp0: \s, c -> lex_numexp0(s, c),
+    numexpsign: \s, c -> lex_numexpsign(s, c),
+    str: \s, c -> lex_str(s, c),
+    esc: \s, c -> lex_esc(s, c),
+    ustart: \s, c -> lex_ustart(s, c),
+    u: \s, c -> lex_u(s, c),
+    comment: \s, c -> lex_comment(s, c)
+  }
+  in lex_finish(fold(chars(src), init, \s, c -> lex_step(table, s, c)))
+
+# ---------------------------------------------------------------------------
+# AST constructors
+# ---------------------------------------------------------------------------
+
+fn n_int(x) = {node: "int", value: x}
+
+fn n_float(x) = {node: "float", value: x}
+
+fn n_str(x) = {node: "str", value: x}
+
+fn n_bool(x) = {node: "bool", value: x}
+
+fn n_null() = {node: "null"}
+
+fn n_var(x) = {node: "var", name: x}
+
+fn n_list(xs) = {node: "list", items: xs}
+
+fn n_record(fields) = {node: "record", fields: fields}
+
+fn n_lambda(params, body) = {node: "lambda", params: params, body: body}
+
+fn n_let(name, value, body) = {node: "let", name: name, value: value, body: body}
+
+fn n_unary(op, operand) = {node: "unary", op: op, operand: operand}
+
+fn n_call(fn_expr, args) = {node: "call", "fn": fn_expr, args: args}
+
+fn n_field(obj, name) = {node: "field", obj: obj, name: name}
+
+fn n_index(obj, idx) = {node: "index", obj: obj, index: idx}
+
+fn n_binary(op, left, right) =
+  choose(op == "|>", \_ -> choose(right.node == "call", \_ -> {node: "call", "fn": right.fn, args: prepend(left, right.args)}, \_ -> {node: "call", "fn": right, args: [left]}), \_ -> {node: "binary", op: op, left: left, right: right})
+
+# ---------------------------------------------------------------------------
+# parser: fold over tokens with an explicit frame stack
+# ---------------------------------------------------------------------------
+
+fn top_frame() = {
+  kind: "top", mode: "start", vals: [], ops: [], expect: "operand",
+  def_kind: "", def_name: "", params: [], cur_line: 1, cur_col: 1,
+  import_path: "", import_line: 1, import_col: 1,
+  field_pending: false, field_line: 1, field_col: 1,
+  consumed: false, items: [], args: [], fields: [], bindings: [], name: "",
+  key: "", "fn": null, obj: null, key_or_value: "key", just_comma: false,
+  pstate: "first", pname: "", opts: {}
+}
+
+fn top_frame_of(st) = at(st.frames, len(st.frames) - 1)
+
+fn is_binop_tok(tok) =
+  (tok.k == "sym" and contains(["|>", "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "%"], tok.v))
+  or (tok.k == "IDENT" and contains(["and", "or"], tok.v))
+
+fn is_postfix_tok(tok) = tok.k == "sym" and contains(["(", ".", "["], tok.v)
+
+fn is_cont_op(tok) = is_binop_tok(tok) or is_postfix_tok(tok)
+
+fn unary_once(f) =
+  let o = last(f.ops)
+  in choose(not(is_null(o)) and o.unary, \_ -> let x = last(f.vals)
+       let n = n_unary("-", x)
+       in set(set(f, "ops", sans_last(f.ops)), "vals", append(sans_last(f.vals), n)), \_ -> f)
+
+fn reduce_unaries_once(f) =
+  let o = last(f.ops)
+  in choose(not(is_null(o)) and o.unary, \_ -> unary_once(f), \_ -> f)
+
+fn reduce_unaries(f) = fold(range(0, len(f.ops) + 1), f, \s, _ -> reduce_unaries_once(s))
+
+fn reduce_once(f) =
+  let o = last(f.ops)
+  let ops2 = sans_last(f.ops)
+  let vals = f.vals
+  let right = last(vals)
+  let rest = sans_last(vals)
+  let left = last(rest)
+  let rest2 = sans_last(rest)
+  let n = n_binary(o.op, left, right)
+  in set(set(f, "ops", ops2), "vals", append(rest2, n))
+
+fn reduce_all_once(f) =
+  let o = last(f.ops)
+  in choose(not(is_null(o)) and not(o.unary), \_ -> reduce_once(f), \_ -> f)
+
+fn finish_frame_expr(f) =
+  let f1 = reduce_unaries(f)
+  let f2 = fold(range(0, len(f1.ops) + 1), f1, \s, _ -> reduce_all_once(s))
+  in at(f2.vals, 0)
+
+fn feed_operand(f, n) =
+  set(set(f, "vals", append(f.vals, n)), "expect", "op")
+
+fn pop_feed(st, n) =
+  let fs = st.frames
+  let parent = at(fs, len(fs) - 2)
+  let parent2 = feed_operand(parent, n)
+  in set(st, "frames", append(slice(fs, 0, len(fs) - 2), parent2))
+
+fn unwind_lambda(st, tok) =
+  let f = top_frame_of(st)
+  in choose(f.mode == "body" and f.expect == "op" and not(f.field_pending) and not(is_cont_op(tok)), \_ -> let body = finish_frame_expr(f)
+       let node = n_lambda(f.params, body)
+       in pop_feed(st, node), \_ -> st)
+
+fn parse_fail(st, line, col, msg) =
+  choose(st.error != null, \_ -> st, \_ -> set(st, "error", pos_str(st.file, line, col, "syntax error", msg)))
+
+fn parse_fail_tok(st, tok, msg) = parse_fail(st, tok.line, tok.col, msg)
+
+fn replace_top(st, f) = set(st, "frames", append(sans_last(st.frames), f))
+
+fn wrap_lets(bindings, body) =
+  fold(reverse(bindings), body, \b, pair -> n_let(pair[0], pair[1], b))
+
+fn unwind_let(st, tok) =
+  let f = top_frame_of(st)
+  in choose(f.state == "value", \_ -> choose(f.expect == "op" and not(f.field_pending) and not(is_cont_op(tok)), \_ -> choose(tok.k == "IDENT" and tok.v == "in", \_ -> let val = finish_frame_expr(f)
+           let binds = append(f.bindings, [f.name, val])
+           let f2 = set(set(set(set(f, "bindings", binds), "state", "body"),
+                          "expect", "operand"), "vals", [])
+           let f3 = set(set(f2, "ops", []), "consumed", true)
+           in replace_top(set(st, "consumed", true), f3), \_ -> choose(tok.k == "IDENT" and tok.v == "let", \_ -> let val = finish_frame_expr(f)
+             let binds = append(f.bindings, [f.name, val])
+             let f2 = set(set(set(f, "bindings", binds), "state", "bind_name"),
+                          "name", "")
+             let f3 = set(set(set(f2, "expect", "operand"), "vals", []), "ops", [])
+             let f4 = set(f3, "consumed", true)
+             in replace_top(set(st, "consumed", true), f4), \_ -> parse_fail_tok(st, tok, "expected 'in' to finish let binding"))), \_ -> st), \_ -> choose(f.state == "body" and f.expect == "op" and not(f.field_pending) and not(is_cont_op(tok)), \_ -> let body = finish_frame_expr(f)
+         let node = wrap_lets(f.bindings, body)
+         in pop_feed(st, node), \_ -> st))
+
+fn is_starter(tok) = tok.k == "IDENT" and contains(["fn", "let", "import"], tok.v)
+
+fn unwind_top(st, tok) =
+  let f = top_frame_of(st)
+  in choose(f.mode == "expr" and f.expect == "op" and not(f.field_pending) and (is_starter(tok) or tok.k == "EOF"), \_ -> let body = finish_frame_expr(f)
+       let d = choose(f.def_kind == "fn", \_ -> {kind: "fn", name: f.def_name, params: f.params, body: body}, \_ -> {kind: "let", name: f.def_name, body: body})
+       let defs2 = append(st.defs, d)
+       let f2 = set(set(set(set(set(f, "mode", "start"), "vals", []), "ops", []),
+                      "expect", "operand"), "def_name", "")
+       let f3 = set(f2, "def_kind", "")
+       in replace_top(set(st, "defs", defs2), f3), \_ -> st)
+
+fn push_frame(st, f) = set(st, "frames", append(st.frames, f))
+
+fn frame_base(kind) = {
+  kind: kind, mode: "expr", vals: [], ops: [], expect: "operand",
+  field_pending: false, field_line: 1, field_col: 1, consumed: false,
+  items: [], args: [], fields: [], bindings: [], name: "", key: "",
+  "fn": null, obj: null, params: [], just_comma: false, pstate: "first",
+  pname: "", opts: {}, state: "", st_line: 1, st_col: 1
+}
+
+fn tok_desc(tok) =
+  choose(tok.k == "EOF", \_ -> "end of file", \_ -> choose(tok.k == "IDENT" or tok.k == "sym", \_ -> "'" + tok.v + "'", \_ -> choose(tok.k == "STRING", \_ -> "string literal", \_ -> to_string(tok.v))))
+
+fn top_feed(st, f) = replace_top(st, f)
+
+# ---- unwinding on a token -------------------------------------------------
+
+fn operand_literal(tok) =
+  choose(tok.k == "INT", \_ -> n_int(tok.v), \_ -> choose(tok.k == "FLOAT", \_ -> n_float(tok.v), \_ -> choose(tok.k == "STRING", \_ -> n_str(tok.v), \_ -> choose(tok.k == "IDENT" and tok.v == "true", \_ -> n_bool(true), \_ -> choose(tok.k == "IDENT" and tok.v == "false", \_ -> n_bool(false), \_ -> choose(tok.k == "IDENT" and tok.v == "null", \_ -> n_null(), \_ -> null))))))
+
+fn expr_operand(st, tok, f) =
+  choose(tok.k == "INT" or tok.k == "FLOAT" or tok.k == "STRING", \_ -> top_feed(st, feed_operand(f, operand_literal(tok))), \_ -> choose(tok.k == "IDENT" and contains(["true", "false", "null"], tok.v), \_ -> top_feed(st, feed_operand(f, operand_literal(tok))), \_ -> choose(tok.k == "sym" and tok.v == "(", \_ -> push_frame(st, frame_base("paren")), \_ -> choose(tok.k == "sym" and tok.v == "[", \_ -> push_frame(st, frame_base("list")), \_ -> choose(tok.k == "sym" and tok.v == "{", \_ -> push_frame(st, set(frame_base("record"), "state", "key_or_close")), \_ -> choose(tok.k == "sym" and tok.v == "\\", \_ -> let lf = set(set(set(frame_base("lambda"), "pstate", "first"), "params", []), "mode", "params")
+        in push_frame(st, lf), \_ -> choose(tok.k == "sym" and tok.v == "-", \_ -> top_feed(st, set(f, "ops", append(f.ops, {op: "-", unary: true}))), \_ -> choose(tok.k == "IDENT" and tok.v == "fn", \_ -> parse_fail_tok(st, tok, "function definitions are only allowed at top level; use a lambda \\x -> expression inside expressions"), \_ -> choose(tok.k == "IDENT" and tok.v == "let", \_ -> let lf = set(set(set(frame_base("let"), "state", "bind_name"), "bindings", []), "mode", "plain")
+        in push_frame(st, lf), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> choose(tok.k == "IDENT" and is_keyword(tok.v), \_ -> parse_fail_tok(st, tok, "unexpected keyword '" + tok.v + "'; a single expression was expected"), \_ -> choose(tok.k == "IDENT", \_ -> top_feed(st, feed_operand(f, n_var(tok.v))), \_ -> choose(tok.k == "EOF", \_ -> parse_fail_tok(st, tok, "expected an expression but found end of file"), \_ -> parse_fail_tok(st, tok, "expected an expression but found " + tok_desc(tok)))))))))))))))
+
+fn prec(op) =
+  get({"|>": 1, "or": 2, "and": 3, "==": 4, "!=": 4, "<": 5, "<=": 5, ">": 5, ">=": 5,
+       "+": 6, "-": 6, "*": 7, "/": 7, "%": 7}, op, 0)
+
+fn reduce_higher_once(f, p) =
+  let o = last(f.ops)
+  in choose(not(is_null(o)) and not(o.unary) and prec(o.op) >= p, \_ -> reduce_once(f), \_ -> f)
+
+fn push_binop(f, op) =
+  let f1 = reduce_unaries(f)
+  let f2 = fold(range(0, len(f1.ops) + 1), f1, \s, _ -> reduce_higher_once(s, prec(op)))
+  in set(set(f2, "ops", append(f2.ops, {op: op, unary: false})), "expect", "operand")
+
+fn expr_op(st, tok, f) =
+  let st2 = choose(is_binop_tok(tok), \_ -> top_feed(st, push_binop(f, tok.v)), \_ -> st)
+  let f2 = top_frame_of(st2)
+  in choose(is_binop_tok(tok), \_ -> st2, \_ -> choose(tok.k == "sym" and tok.v == "(", \_ -> let fn_expr = last(f2.vals)
+       let par = set(f2, "vals", sans_last(f2.vals))
+       let par2 = set(par, "expect", "operand")
+       let cf = set(frame_base("call"), "fn", fn_expr)
+       let st3 = replace_top(st, par2)
+       in push_frame(st3, cf), \_ -> choose(tok.k == "sym" and tok.v == ".", \_ -> top_feed(st, set(set(set(f2, "field_pending", true), "field_line", tok.line), "field_col", tok.col)), \_ -> choose(tok.k == "sym" and tok.v == "[", \_ -> let obj = last(f2.vals)
+       let par = set(f2, "vals", sans_last(f2.vals))
+       let par2 = set(par, "expect", "operand")
+       let ix = set(frame_base("index"), "obj", obj)
+       let st3 = replace_top(st, par2)
+       in push_frame(st3, ix), \_ -> choose(tok.k == "EOF", \_ -> parse_fail_tok(st, tok, "unexpected end of file"), \_ -> parse_fail_tok(st, tok, "unexpected token " + tok_desc(tok)))))))
+
+fn dispatch_paren(st, tok, f) =
+  choose(f.expect == "operand", \_ -> expr_operand(st, tok, f), \_ -> choose(tok.k == "sym" and tok.v == ")", \_ -> let node = finish_frame_expr(f)
+      in pop_feed(st, node), \_ -> expr_op(st, tok, f)))
+
+fn dispatch_list(st, tok, f) =
+  choose(f.expect == "operand", \_ -> choose(tok.k == "sym" and tok.v == "]", \_ -> choose(len(f.items) == 0 or f.just_comma, \_ -> pop_feed(st, n_list(f.items)), \_ -> parse_fail_tok(st, tok, "expected an expression but found ']'")), \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> parse_fail_tok(st, tok, "expected an expression but found ','"), \_ -> expr_operand(st, tok, f))), \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> let node = finish_frame_expr(f)
+      let items2 = append(f.items, node)
+      let f2 = set(set(set(set(set(f, "items", items2), "vals", []), "ops", []),
+                      "expect", "operand"), "just_comma", true)
+      in top_feed(st, f2), \_ -> choose(tok.k == "sym" and tok.v == "]", \_ -> let node = finish_frame_expr(f)
+        in pop_feed(st, n_list(append(f.items, node))), \_ -> expr_op(st, tok, f))))
+
+fn dispatch_call(st, tok, f) =
+  choose(f.expect == "operand", \_ -> choose(tok.k == "sym" and tok.v == ")", \_ -> choose(len(f.args) == 0 or f.just_comma, \_ -> pop_feed(st, n_call(f.fn, f.args)), \_ -> parse_fail_tok(st, tok, "expected an expression but found ')'")), \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> parse_fail_tok(st, tok, "expected an expression but found ','"), \_ -> expr_operand(st, tok, f))), \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> let node = finish_frame_expr(f)
+      let args2 = append(f.args, node)
+      let f2 = set(set(set(set(set(f, "args", args2), "vals", []), "ops", []),
+                      "expect", "operand"), "just_comma", true)
+      in top_feed(st, f2), \_ -> choose(tok.k == "sym" and tok.v == ")", \_ -> let node = finish_frame_expr(f)
+        in pop_feed(st, n_call(f.fn, append(f.args, node))), \_ -> expr_op(st, tok, f))))
+
+fn dispatch_index(st, tok, f) =
+  choose(f.expect == "operand", \_ -> expr_operand(st, tok, f), \_ -> choose(tok.k == "sym" and tok.v == "]", \_ -> let idx = finish_frame_expr(f)
+      in pop_feed(st, n_index(f.obj, idx)), \_ -> expr_op(st, tok, f)))
+
+fn dispatch_record(st, tok, f) =
+  choose(f.state == "key_or_close", \_ -> choose(tok.k == "sym" and tok.v == "}", \_ -> pop_feed(st, n_record(f.fields)), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> choose(tok.k == "IDENT" and is_keyword(tok.v), \_ -> parse_fail_tok(st, tok, "keyword '" + tok.v + "' cannot be a field name; quote it"), \_ -> choose(tok.k == "IDENT" or tok.k == "STRING", \_ -> let f2 = set(set(set(f, "key", tok.v), "state", "colon"), "just_comma", false)
+            in top_feed(st, f2), \_ -> parse_fail_tok(st, tok, "record fields need a name or string key before ':'"))))), \_ -> choose(f.state == "colon", \_ -> choose(tok.k == "sym" and tok.v == ":", \_ -> let f2 = set(set(set(set(f, "state", "value"), "vals", []), "ops", []), "expect", "operand")
+        in top_feed(st, f2), \_ -> parse_fail_tok(st, tok, "expected ':' after record field name")), \_ -> choose(f.expect == "operand", \_ -> choose(tok.k == "sym" and (tok.v == "}" or tok.v == ","), \_ -> parse_fail_tok(st, tok, "expected an expression but found " + tok_desc(tok)), \_ -> expr_operand(st, tok, f)), \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> let val = finish_frame_expr(f)
+          let fields2 = append(f.fields, [f.key, val])
+          let f2 = set(set(set(set(set(set(f, "fields", fields2), "state", "key_or_close"),
+                          "key", ""), "vals", []), "ops", []), "just_comma", true)
+          in top_feed(st, f2), \_ -> choose(tok.k == "sym" and tok.v == "}", \_ -> let val = finish_frame_expr(f)
+            in pop_feed(st, n_record(append(f.fields, [f.key, val]))), \_ -> expr_op(st, tok, f))))))
+
+fn add_param(st, tok, f, where) =
+  choose(tok.k == "IDENT" and is_plain_ident(tok.v), \_ -> choose(contains(f.params, tok.v), \_ -> parse_fail_tok(st, tok, "duplicate parameter '" + tok.v + "'"), \_ -> top_feed(st, set(f, "params", append(f.params, tok.v)))), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "expected " + where + " but found " + tok_desc(tok))))
+
+fn dispatch_lambda(st, tok, f) =
+  choose(f.mode == "params", \_ -> choose(f.pstate == "first", \_ -> let st2 = add_param(st, tok, f, "lambda parameter")
+      in choose(st2.error != null, \_ -> st2, \_ -> top_feed(st2, set(top_frame_of(st2), "pstate", "more"))), \_ -> choose(f.pstate == "more", \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> top_feed(st, set(f, "pstate", "after_comma")), \_ -> choose(tok.k == "sym" and tok.v == "->", \_ -> let f2 = set(set(set(set(f, "mode", "body"), "pstate", "done"), "vals", []), "ops", [])
+            let f3 = set(f2, "expect", "operand")
+            in top_feed(st, f3), \_ -> parse_fail_tok(st, tok, "expected ',' or '->' in lambda parameters"))), \_ -> choose(tok.k == "IDENT", \_ -> let st2 = add_param(st, tok, f, "lambda parameter")
+          in choose(st2.error != null, \_ -> st2, \_ -> top_feed(st2, set(top_frame_of(st2), "pstate", "more"))), \_ -> parse_fail_tok(st, tok, "expected lambda parameter after ','")))), \_ -> choose(f.mode == "body", \_ -> choose(f.expect == "operand", \_ -> expr_operand(st, tok, f), \_ -> expr_op(st, tok, f)), \_ -> st))
+
+fn dispatch_let(st, tok, f) =
+  choose(f.state == "bind_name", \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v), \_ -> top_feed(st, set(set(f, "name", tok.v), "state", "bind_eq")), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> choose(tok.k == "IDENT" and (tok.v == "_"), \_ -> top_feed(st, set(set(f, "name", "_"), "state", "bind_eq")), \_ -> parse_fail_tok(st, tok, "expected binding name but found " + tok_desc(tok))))), \_ -> choose(f.state == "bind_eq", \_ -> choose(tok.k == "sym" and tok.v == "=", \_ -> let f2 = set(set(set(set(f, "state", "value"), "vals", []), "ops", []), "expect", "operand")
+        in top_feed(st, f2), \_ -> parse_fail_tok(st, tok, "expected '=' in let binding")), \_ -> choose(f.expect == "operand", \_ -> choose(tok.k == "IDENT" and tok.v == "let", \_ -> parse_fail_tok(st, tok, "expected an expression but found 'let'"), \_ -> expr_operand(st, tok, f)), \_ -> expr_op(st, tok, f))))
+
+# ---- top level ------------------------------------------------------------
+
+fn top_duplicate(st, tok) =
+  parse_fail_tok(st, tok, "duplicate top-level name '" + tok.v + "'")
+
+fn top_add_name(st, name) = set(st, "names", append(st.names, name))
+
+fn start_top_expr(st, f, kind, name, params) =
+  let f2 = set(set(set(set(set(set(f, "mode", "expr"), "def_kind", kind),
+                 "def_name", name), "params", params), "vals", []), "ops", [])
+  let f3 = set(f2, "expect", "operand")
+  in top_feed(st, f3)
+
+fn dispatch_top(st, tok, f) =
+  choose(f.mode == "start", \_ -> choose(tok.k == "EOF", \_ -> st, \_ -> choose(tok.k == "IDENT" and tok.v == "fn", \_ -> top_feed(st, set(f, "mode", "fn_name")), \_ -> choose(tok.k == "IDENT" and tok.v == "let", \_ -> top_feed(st, set(f, "mode", "let_name")), \_ -> choose(tok.k == "IDENT" and tok.v == "import", \_ -> top_feed(st, set(f, "mode", "import_path")), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "unexpected " + tok_desc(tok) + " at top level; expected 'fn', 'let', or 'import'")))))), \_ -> choose(f.mode == "fn_name", \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v) and not(contains(st.names, tok.v)), \_ -> let st2 = top_add_name(st, tok.v)
+      let f2 = set(set(set(set(top_frame_of(st2), "mode", "fn_params_open"), "def_name", tok.v), "params", []), "def_kind", "fn")
+      in top_feed(st2, f2), \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v), \_ -> top_duplicate(st, tok), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "expected function name but found " + tok_desc(tok))))), \_ -> choose(f.mode == "fn_params_open", \_ -> choose(tok.k == "sym" and tok.v == "(", \_ -> top_feed(st, set(f, "mode", "fn_params_first")), \_ -> parse_fail_tok(st, tok, "expected '(' after function name; parameters are a comma-separated list in parentheses")), \_ -> choose(f.mode == "fn_params_first", \_ -> choose(tok.k == "sym" and tok.v == ")", \_ -> top_feed(st, set(f, "mode", "fn_eq")), \_ -> let st2 = add_param(st, tok, f, "parameter name")
+      in choose(st2.error != null, \_ -> st2, \_ -> top_feed(st2, set(top_frame_of(st2), "mode", "fn_params_more")))), \_ -> choose(f.mode == "fn_params_more", \_ -> choose(tok.k == "sym" and tok.v == ",", \_ -> top_feed(st, set(f, "mode", "fn_params_after_comma")), \_ -> choose(tok.k == "sym" and tok.v == ")", \_ -> top_feed(st, set(f, "mode", "fn_eq")), \_ -> parse_fail_tok(st, tok, "expected ',' or ')' in parameter list"))), \_ -> choose(f.mode == "fn_params_after_comma", \_ -> choose(tok.k == "sym" and tok.v == ")", \_ -> top_feed(st, set(f, "mode", "fn_eq")), \_ -> let st2 = add_param(st, tok, f, "parameter name")
+      in choose(st2.error != null, \_ -> st2, \_ -> top_feed(st2, set(top_frame_of(st2), "mode", "fn_params_more")))), \_ -> choose(f.mode == "fn_eq", \_ -> choose(tok.k == "sym" and tok.v == "=", \_ -> start_top_expr(st, f, "fn", f.def_name, f.params), \_ -> parse_fail_tok(st, tok, "expected '='; function bodies are single expressions: fn name(args) = expression")), \_ -> choose(f.mode == "let_name", \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v) and tok.v != "_" and not(contains(st.names, tok.v)), \_ -> let st2 = top_add_name(st, tok.v)
+      let f2 = set(set(set(top_frame_of(st2), "mode", "let_eq"), "def_name", tok.v), "def_kind", "let")
+      in top_feed(st2, f2), \_ -> choose(tok.k == "IDENT" and tok.v == "_", \_ -> parse_fail_tok(st, tok, "top-level bindings need a name; '_' is only for local effects"), \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v), \_ -> top_duplicate(st, tok), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "expected binding name but found " + tok_desc(tok)))))), \_ -> choose(f.mode == "let_eq", \_ -> choose(tok.k == "sym" and tok.v == "=", \_ -> start_top_expr(st, f, "let", f.def_name, []), \_ -> parse_fail_tok(st, tok, "expected '=' in top-level let")), \_ -> choose(f.mode == "import_path", \_ -> choose(tok.k == "STRING", \_ -> let f2 = set(set(set(f, "import_path", tok.v), "import_line", tok.line), "import_col", tok.col)
+      in top_feed(st, set(f2, "mode", "import_as")), \_ -> parse_fail_tok(st, tok, "imports look like: import \"path/to/file.fweave\" as name")), \_ -> choose(f.mode == "import_as", \_ -> choose(tok.k == "IDENT" and tok.v == "as", \_ -> top_feed(st, set(f, "mode", "import_alias")), \_ -> parse_fail_tok(st, tok, "expected 'as' in import statement")), \_ -> choose(f.mode == "import_alias", \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v) and not(contains(st.names, tok.v)), \_ -> let st2 = top_add_name(st, tok.v)
+      let imp = {path: f.import_path, alias: tok.v}
+      let f2 = set(top_frame_of(st2), "mode", "start")
+      in top_feed(set(st2, "imports", append(st2.imports, imp)), f2), \_ -> choose(tok.k == "IDENT" and is_plain_ident(tok.v), \_ -> top_duplicate(st, tok), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "expected import alias but found " + tok_desc(tok))))), \_ -> choose(f.mode == "expr", \_ -> choose(f.expect == "operand", \_ -> expr_operand(st, tok, f), \_ -> choose(tok.k == "EOF", \_ -> st, \_ -> expr_op(st, tok, f))), \_ -> parse_fail_tok(st, tok, "internal parser state error"))))))))))))))
+
+# ---- dispatch -------------------------------------------------------------
+
+fn parse_init(file) = {
+  file: file, frames: [top_frame()], imports: [], defs: [], names: [], error: null,
+  tables: {
+    frame: {
+      top: \st, tok, f -> dispatch_top(st, tok, f),
+      paren: \st, tok, f -> dispatch_paren(st, tok, f),
+      list: \st, tok, f -> dispatch_list(st, tok, f),
+      call: \st, tok, f -> dispatch_call(st, tok, f),
+      index: \st, tok, f -> dispatch_index(st, tok, f),
+      record: \st, tok, f -> dispatch_record(st, tok, f),
+      lambda: \st, tok, f -> dispatch_lambda(st, tok, f),
+      "let": \st, tok, f -> dispatch_let(st, tok, f)
+    },
+    unwind: {
+      lambda: \st, tok -> unwind_lambda(st, tok),
+      "let": \st, tok -> unwind_let(st, tok),
+      top: \st, tok -> unwind_top(st, tok),
+      paren: \st, tok -> st,
+      list: \st, tok -> st,
+      call: \st, tok -> st,
+      index: \st, tok -> st,
+      record: \st, tok -> st
+    }
+  }
+}
+
+fn unwind_step(st, tok) =
+  choose(st.error != null or st.consumed, \_ -> st, \_ -> let f = top_frame_of(st)
+    let h = at(at(st.tables, "unwind"), f.kind)
+    in choose(is_null(h), \_ -> st, \_ -> h(st, tok)))
+
+# ---- expression handling --------------------------------------------------
+
+fn is_literal_tok(tok) = not(is_null(operand_literal(tok)))
+
+fn handle_field(st, tok, f) =
+  choose(tok.k == "IDENT" and not(is_forbidden(tok.v)), \_ -> let obj = last(f.vals)
+    let node = n_field(obj, tok.v)
+    let f2 = set(set(set(f, "vals", append(sans_last(f.vals), node)), "field_pending", false), "expect", "op")
+    in top_feed(st, f2), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "expected field name after '.'")))
+
+# ---- frames: paren, list, call, index, record, lambda, let ----------------
+
+fn top_ident_name(st, tok, what) =
+  choose(tok.k == "IDENT" and is_plain_ident(tok.v), \_ -> choose(contains(st.names, tok.v), \_ -> top_duplicate(st, tok), \_ -> top_add_name(st, tok.v)), \_ -> choose(tok.k == "IDENT" and is_forbidden(tok.v), \_ -> parse_fail_tok(st, tok, "'" + tok.v + "' is not allowed: " + forbidden_message(tok.v)), \_ -> parse_fail_tok(st, tok, "expected " + what + " but found " + tok_desc(tok))))
+
+fn dispatch_normal(st, tok, f) =
+  let h = at(at(st.tables, "frame"), f.kind)
+  in choose(is_null(h), \_ -> parse_fail_tok(st, tok, "internal parser frame error"), \_ -> h(st, tok, f))
+
+fn dispatch(st, tok) =
+  let f = top_frame_of(st)
+  in choose(f.field_pending, \_ -> handle_field(st, tok, f), \_ -> dispatch_normal(st, tok, f))
+
+fn parse_token(st, tok) =
+  choose(st.error != null, \_ -> st, \_ -> let s0 = set(st, "consumed", false)
+    let s1 = fold(range(0, len(s0.frames) + 1), s0, \s, _ -> unwind_step(s, tok))
+    in choose(s1.error != null, \_ -> s1, \_ -> choose(s1.consumed, \_ -> set(s1, "consumed", false), \_ -> dispatch(s1, tok))))
+
+fn parse_tokens(tokens, filename) =
+  let init = parse_init(filename)
+  in fold(tokens, init, parse_token)
+
+# ---------------------------------------------------------------------------
+# driver: arguments, file IO, error reporting
+# ---------------------------------------------------------------------------
+
+fn usage() =
+  "usage: fweavec compile INPUT.fweave [-o OUTPUT.kwbc]\n" +
+  "       fweavec check INPUT.fweave\n" +
+  "       fweavec --version\n"
+
+fn version_text() = "fweavec 0.1.0 (Fernweave self-hosting compiler)"
+
+fn plan_fail(msg) = {code: 1, out_path: null, out_text: null, msg: msg + "\n", err: true}
+
+fn plan_message(text) = {code: 0, out_path: null, out_text: null, msg: text, err: false}
+
+fn plan_write(path, text) = {code: 0, out_path: path, out_text: text, msg: null, err: false}
+
+fn strip_ext(path) =
+  choose(ends_with(path, ".fweave"), \_ -> slice(path, 0, len(path) - 7) + ".kwbc", \_ -> path + ".kwbc")
+
+fn command_plan(args) =
+  let cmd = at(args, 0)
+  let rest = drop(args, 1)
+  let is_compile = cmd == "compile"
+  let is_check = cmd == "check"
+  let input = at(rest, 0)
+  let out = choose(len(rest) >= 3 and at(rest, 1) == "-o", \_ -> at(rest, 2), \_ -> choose(len(rest) >= 2 and starts_with(at(rest, 1), "-o="), \_ -> slice(at(rest, 1), 3, len(at(rest, 1))), \_ -> strip_ext(choose(is_null(input), \_ -> "", \_ -> input))))
+  let src_res = read_file(choose(is_compile or is_check, \_ -> choose(is_null(input), \_ -> "", \_ -> input), \_ -> ""))
+  let ok_plan =
+    choose(is_null(input), \_ -> plan_fail("error: missing input file\n" + usage()), \_ -> choose(not(src_res.ok), \_ -> plan_fail("error: " + src_res.error), \_ -> let lx = lex_source(src_res.value, input)
+        in choose(lx.error != null, \_ -> plan_fail(lx.error), \_ -> let pr = parse_tokens(lx.toks, input)
+             in choose(pr.error != null, \_ -> plan_fail(pr.error), \_ -> let ir = {format: "fernweave-ir/1", imports: pr.imports, defs: pr.defs}
+                  in choose(is_compile, \_ -> plan_write(out, to_json(ir) + "\n"), \_ -> plan_message("ok: " + input + "\n"))))))
+  in choose(is_compile or is_check, \_ -> ok_plan, \_ -> choose(cmd == "--version" or cmd == "-V", \_ -> plan_message(version_text() + "\n"), \_ -> {code: 2, out_path: null, out_text: null, msg: usage(), err: true}))
+
+fn emit_message(msg, is_err) =
+  let _ = each(choose(is_null(msg) or not(is_err), \_ -> [], \_ -> [null]), \_ -> write_err(msg))
+  in each(choose(is_null(msg) or is_err, \_ -> [], \_ -> [null]), \_ -> write(msg))
+
+fn commit_write(path, text) =
+  let wr = write_file(path, text)
+  let failed = each(choose(wr.ok, \_ -> [], \_ -> [null]), \_ -> write_err("error: " + wr.error + "\n"))
+  in each(choose(wr.ok, \_ -> [], \_ -> [null]), \_ -> exit(1))
+
+fn run_plan(plan) =
+  let _ = each(choose(is_null(plan.out_path), \_ -> [], \_ -> [null]), \_ -> commit_write(plan.out_path, plan.out_text))
+  let m = emit_message(plan.msg, plan.err)
+  in exit(plan.code)
+
+fn main(args) = run_plan(command_plan(args))
